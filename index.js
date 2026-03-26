@@ -1,3 +1,4 @@
+import "dotenv/config"
 import Stripe from "stripe"
 import express from "express"
 
@@ -16,81 +17,15 @@ const requireKey = () => {
 
 const stripe = new Stripe(requireKey())
 
-const DEFAULT_PRODUCT = {
-    name: "Sample Product",
-    description: "Demo item for payment link MVP",
-    amount: 5000,
-    currency: "usd",
+const successUrl = process.env.SUCCESS_URL
+const cancelUrl = process.env.CANCEL_URL
+
+const findProductByExternalId = async (externalId) => {
+    const query = `active:'true' AND metadata['externalId']:'${externalId}'`
+    const result = await stripe.products.search({ query, limit: 1 })
+    return result.data[0] || null
 }
 
-const parsePositiveInt = (value, field) => {
-    const parsed = Number.parseInt(value, 10)
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-        throw new BadRequestError(`${field} must be a positive integer.`)
-    }
-    return parsed
-}
-
-const ensureProduct = async ({ productId, name, description }) => {
-    if (productId) {
-        return { id: productId, reused: true }
-    }
-    const product = await stripe.products.create({ name, description })
-    return { ...product, reused: false }
-}
-
-const ensurePrice = async ({ priceId, productId, currency, amount }) => {
-    if (priceId) {
-        return { id: priceId, reused: true }
-    }
-    const price = await stripe.prices.create({
-        product: productId,
-        currency,
-        unit_amount: amount,
-    })
-    return { ...price, reused: false }
-}
-
-const createPayLink = async ({ priceId, quantity }) => {
-    const link = await stripe.paymentLinks.create({
-        line_items: [
-            {
-                price: priceId,
-                quantity,
-            },
-        ],
-    })
-    return link
-}
-
-const validateRequest = (body) => {
-    const quantity = parsePositiveInt(body.quantity ?? 1, "quantity")
-
-    if (!body.priceId) {
-        const amount = parsePositiveInt(body.amount ?? DEFAULT_PRODUCT.amount, "amount")
-        const currency = (body.currency || DEFAULT_PRODUCT.currency).toLowerCase()
-
-        return {
-            productId: body.productId,
-            priceId: undefined,
-            name: body.name || DEFAULT_PRODUCT.name,
-            description: body.description || DEFAULT_PRODUCT.description,
-            amount,
-            currency,
-            quantity,
-        }
-    }
-
-    return {
-        productId: body.productId,
-        priceId: body.priceId,
-        name: body.name,
-        description: body.description,
-        amount: undefined,
-        currency: undefined,
-        quantity,
-    }
-}
 
 app.get("/health", (_req, res) => {
     res.json({ status: "ok" })
@@ -98,35 +33,101 @@ app.get("/health", (_req, res) => {
 
 app.post("/payment-links", async (req, res) => {
     try {
-        const input = validateRequest(req.body || {})
+        const body = req.body || {}
+        const externalId = body.id || body.Id || body.ID
+        const { amount, currency, name, description } = body
 
-        let product
-        if (!input.priceId) {
-            product = await ensureProduct({
-                productId: input.productId,
-                name: input.name,
-                description: input.description,
+        if (!externalId) {
+            throw new BadRequestError("Provide id to tie product with your record.")
+        }
+
+        const amountNumber = Number(amount)
+        const hasAmount = Number.isFinite(amountNumber)
+        const normalizedCurrency = currency ? String(currency).toLowerCase() : undefined
+
+        let product = await findProductByExternalId(externalId)
+        let productReused = Boolean(product)
+
+        if (!product) {
+            if (!hasAmount || !normalizedCurrency) {
+                throw new BadRequestError("Provide amount and currency when creating a new product.")
+            }
+
+            product = await stripe.products.create({
+                name: name || "Invoice",
+                description: description || "Payment link",
+                metadata: { externalId },
             })
         }
 
-        const price = input.priceId
-            ? { id: input.priceId, reused: true }
-            : await ensurePrice({
-                    priceId: undefined,
-                    productId: (product || {}).id,
-                    currency: input.currency,
-                    amount: input.amount,
-                })
+        // If we already stored a payment link on this product, return it if active
+        if (product.metadata && product.metadata.paymentLinkId) {
+            try {
+                const existingLink = await stripe.paymentLinks.retrieve(product.metadata.paymentLinkId)
+                if (existingLink.active) {
+                    res.status(200).json({
+                        productId: product.id,
+                        priceId: null,
+                        paymentLink: existingLink.url,
+                        reused: {
+                            product: true,
+                            price: true,
+                            paymentLink: true,
+                        },
+                    })
+                    return
+                }
+            } catch (_e) {
+                // If retrieval fails, fall through to create fresh link
+            }
+        }
 
-        const link = await createPayLink({ priceId: price.id, quantity: input.quantity })
+        // Try to reuse existing active price for this product
+        const priceSearch = await stripe.prices.search({
+            query: `active:'true' AND product:'${product.id}'`,
+            limit: 1,
+        })
+
+        let price = priceSearch.data[0] || null
+        let priceReused = Boolean(price)
+
+        if (!price) {
+            if (!hasAmount || !normalizedCurrency) {
+                throw new BadRequestError("Provide amount and currency to create a new price.")
+            }
+
+            price = await stripe.prices.create({
+                product: product.id,
+                currency: normalizedCurrency,
+                unit_amount: Math.round(amountNumber * 100),
+                metadata: { externalId },
+            })
+            priceReused = false
+        }
+
+        const link = await stripe.paymentLinks.create({
+            line_items: [
+                {
+                    price: price.id,
+                    quantity: 1,
+                },
+            ],
+            metadata: { externalId },
+        })
+
+        // Store link id on product for future reuse
+        await stripe.products.update(product.id, {
+            metadata: { ...product.metadata, paymentLinkId: link.id },
+        })
 
         res.status(201).json({
-            productId: (product || {}).id || null,
+            productId: product.id,
             priceId: price.id,
             paymentLink: link.url,
             reused: {
-                product: product ? product.reused : !!input.productId,
-                price: price.reused,
+                product: productReused,
+                price: priceReused,
+                paymentLink: false,
             },
         })
     } catch (error) {
